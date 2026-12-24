@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: telegram-omniai-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn flask_app:app
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OMNIAI_API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
