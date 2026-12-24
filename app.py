@@ -108,8 +108,19 @@ def split_message(text, limit=TELEGRAM_MESSAGE_LIMIT):
 
 
 def send_message(chat_id, text):
+    result = None
     for part in split_message(text):
-        telegram_call("sendMessage", {"chat_id": chat_id, "text": part})
+        result = telegram_call("sendMessage", {"chat_id": chat_id, "text": part})
+    return result
+
+
+def edit_message(chat_id, message_id, text):
+    if message_id is None or not text:
+        return
+    telegram_call("editMessageText", {
+        "chat_id": chat_id, "message_id": message_id,
+        "text": text[:TELEGRAM_MESSAGE_LIMIT],
+    })
 
 
 def send_typing(chat_id):
@@ -120,12 +131,23 @@ def send_typing(chat_id):
 # دالة OmniAI (Responses API)
 # ---------------------------------------------------------------------------
 
-def ask_omniai(user_id, user_text):
-    """إرسال الرسالة + ذاكرة المحادثة القصيرة إلى OmniAI، ويرجع نص الرد."""
+def ask_omniai(user_id, user_text, chat_id):
+    """بث الرد من OmniAI وتحديث رسالة تيلجرام أول بأول عشان الرد يبان بسرعة."""
+    import json as _json
+
     history = histories[user_id]
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(history)
     messages.append({"role": "user", "content": user_text})
+
+    placeholder = send_message(chat_id, "⏳ بفكر...")
+    message_id = (placeholder or {}).get("message_id")
+
+    def fail(text):
+        if message_id is not None:
+            edit_message(chat_id, message_id, text)
+        else:
+            send_message(chat_id, text)
 
     response = None
     for attempt in range(3):
@@ -135,54 +157,84 @@ def ask_omniai(user_id, user_text):
                 headers={
                     "Authorization": f"Bearer {OMNIAI_API_KEY}",
                     "Content-Type": "application/json",
-                    "Accept": "application/json",
+                    "Accept": "text/event-stream",
                     "User-Agent": BROWSER_USER_AGENT,
                 },
-                json={"model": OMNIAI_MODEL, "input": messages},
+                json={"model": OMNIAI_MODEL, "input": messages, "stream": True},
                 timeout=55,
+                stream=True,
             )
         except requests.RequestException as exc:
             print(f"[omniai] request failed: {exc}", file=sys.stderr)
-            return "معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية."
-        print(f"[omniai] attempt {attempt + 1} HTTP {response.status_code}: "
-              f"{response.text[:300]}", file=sys.stderr)
+            fail("معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية.")
+            return
+        print(f"[omniai] attempt {attempt + 1} HTTP {response.status_code}",
+              file=sys.stderr)
         if response.status_code == 200:
             break
-        # أخطاء الزحمة المؤقتة: نستنى ونحاول تاني بدل ما نرد بخطأ على طول
+        body = response.text[:300]
+        print(f"[omniai] error body: {body}", file=sys.stderr)
+        response.close()
         if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
             time.sleep(4 * (attempt + 1))
             continue
-        break
-
-    if response.status_code != 200:
         if response.status_code in (401, 403):
-            return (f"في مشكلة في مفتاح OmniAI API (كود {response.status_code}). "
-                    "اتأكد إن OMNIAI_API_KEY صح.")
-        if response.status_code == 429:
-            return "الطلبات كتير دلوقتي أو الرصيد خلص. استنى شوية وجرّب تاني."
-        return (f"معلش، خدمة الذكاء الاصطناعي ردت بخطأ (كود {response.status_code}). "
-                "جرّب تاني كمان شوية.")
+            fail(f"في مشكلة في مفتاح OmniAI API (كود {response.status_code}). "
+                 "اتأكد إن OMNIAI_API_KEY صح.")
+        elif response.status_code == 429:
+            fail("الطلبات كتير دلوقتي أو الرصيد خلص. استنى شوية وجرّب تاني.")
+        else:
+            fail(f"معلش، خدمة الذكاء الاصطناعي ردت بخطأ (كود {response.status_code}). "
+                 "جرّب تاني كمان شوية.")
+        return
 
+    reply = ""
+    last_edit = 0.0
+    last_shown = ""
     try:
-        data = response.json()
-        reply = (data.get("output_text") or "").strip()
-        if not reply:
-            parts = []
-            for item in data.get("output") or []:
-                for block in item.get("content") or []:
-                    if block.get("text"):
-                        parts.append(block["text"])
-            reply = "".join(parts).strip()
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-        print(f"[omniai] unexpected response shape: {exc}", file=sys.stderr)
-        return "معلش، الرد وصل بصيغة مش مفهومة. جرّب تبعت رسالتك تاني."
+        for raw in response.iter_lines(decode_unicode=True):
+            if not raw or not raw.startswith("data:"):
+                continue
+            data = raw[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = _json.loads(data)
+            except ValueError:
+                continue
+            if event.get("type") == "response.output_text.delta":
+                reply += event.get("delta") or ""
+                now = time.time()
+                shown = reply.strip()
+                if (shown and shown != last_shown
+                        and now - last_edit >= 1.2
+                        and len(shown) <= TELEGRAM_MESSAGE_LIMIT):
+                    edit_message(chat_id, message_id, shown + " ▌")
+                    last_shown = shown
+                    last_edit = now
+    except requests.RequestException as exc:
+        print(f"[omniai] stream failed: {exc}", file=sys.stderr)
+        if not reply.strip():
+            fail("معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية.")
+            return
+    finally:
+        response.close()
 
+    reply = reply.strip()
     if not reply:
-        return "معلش، ما وصلنيش رد. جرّب تصيغ رسالتك بشكل تاني."
+        fail("معلش، ما وصلنيش رد. جرّب تصيغ رسالتك بشكل تاني.")
+        return
 
     history.append({"role": "user", "content": user_text})
     history.append({"role": "assistant", "content": reply})
-    return reply
+
+    parts = split_message(reply)
+    if message_id is not None:
+        edit_message(chat_id, message_id, parts[0])
+        for part in parts[1:]:
+            send_message(chat_id, part)
+    else:
+        send_message(chat_id, reply)
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +275,7 @@ def handle_message(message):
         return
 
     send_typing(chat_id)
-    reply = ask_omniai(user_id, text)
-    send_message(chat_id, reply)
+    ask_omniai(user_id, text, chat_id)
 
 
 # ---------------------------------------------------------------------------
