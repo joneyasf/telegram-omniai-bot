@@ -20,6 +20,7 @@
 import hmac
 import os
 import sys
+import time
 from collections import defaultdict, deque
 
 import requests
@@ -31,9 +32,12 @@ app = Flask(__name__)
 # الإعدادات (من متغيرات البيئة)
 # ---------------------------------------------------------------------------
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-OMNIAI_API_KEY = os.environ.get("OMNIAI_API_KEY", "").strip()
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+def _clean(value):
+    return value.strip().strip('"').strip("'").strip()
+
+TELEGRAM_BOT_TOKEN = _clean(os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+OMNIAI_API_KEY = _clean(os.environ.get("OMNIAI_API_KEY", ""))
+WEBHOOK_SECRET = _clean(os.environ.get("WEBHOOK_SECRET", ""))
 OMNIAI_MODEL = os.environ.get("OMNIAI_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
 OMNIAI_BASE_URL = os.environ.get("OMNIAI_BASE_URL", "https://sub.omniai.cc/v1").rstrip("/")
 
@@ -123,29 +127,41 @@ def ask_omniai(user_id, user_text):
     messages.extend(history)
     messages.append({"role": "user", "content": user_text})
 
-    try:
-        response = requests.post(
-            OMNIAI_API_URL,
-            headers={
-                "Authorization": f"Bearer {OMNIAI_API_KEY}",
-                "Content-Type": "application/json",
-                "User-Agent": BROWSER_USER_AGENT,
-            },
-            json={"model": OMNIAI_MODEL, "input": messages},
-            timeout=100,
-        )
-    except requests.RequestException as exc:
-        print(f"[omniai] request failed: {exc}", file=sys.stderr)
-        return "معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية."
+    response = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                OMNIAI_API_URL,
+                headers={
+                    "Authorization": f"Bearer {OMNIAI_API_KEY}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": BROWSER_USER_AGENT,
+                },
+                json={"model": OMNIAI_MODEL, "input": messages},
+                timeout=55,
+            )
+        except requests.RequestException as exc:
+            print(f"[omniai] request failed: {exc}", file=sys.stderr)
+            return "معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية."
+        print(f"[omniai] attempt {attempt + 1} HTTP {response.status_code}: "
+              f"{response.text[:300]}", file=sys.stderr)
+        if response.status_code == 200:
+            break
+        # أخطاء الزحمة المؤقتة: نستنى ونحاول تاني بدل ما نرد بخطأ على طول
+        if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(4 * (attempt + 1))
+            continue
+        break
 
     if response.status_code != 200:
-        print(f"[omniai] HTTP {response.status_code}: {response.text[:500]}",
-              file=sys.stderr)
-        if response.status_code == 401:
-            return "في مشكلة في مفتاح OmniAI API. اتأكد إن OMNIAI_API_KEY صح."
+        if response.status_code in (401, 403):
+            return (f"في مشكلة في مفتاح OmniAI API (كود {response.status_code}). "
+                    "اتأكد إن OMNIAI_API_KEY صح.")
         if response.status_code == 429:
             return "الطلبات كتير دلوقتي أو الرصيد خلص. استنى شوية وجرّب تاني."
-        return "معلش، خدمة الذكاء الاصطناعي ردت بخطأ. جرّب تاني كمان شوية."
+        return (f"معلش، خدمة الذكاء الاصطناعي ردت بخطأ (كود {response.status_code}). "
+                "جرّب تاني كمان شوية.")
 
     try:
         data = response.json()
