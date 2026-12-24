@@ -149,8 +149,9 @@ def ask_omniai(user_id, user_text, chat_id):
         else:
             send_message(chat_id, text)
 
-    response = None
-    for attempt in range(3):
+    reply = ""
+    last_error = ""
+    for attempt in range(4):
         try:
             response = requests.post(
                 OMNIAI_API_URL,
@@ -168,65 +169,88 @@ def ask_omniai(user_id, user_text, chat_id):
             print(f"[omniai] request failed: {exc}", file=sys.stderr)
             fail("معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية.")
             return
+
         print(f"[omniai] attempt {attempt + 1} HTTP {response.status_code}",
               file=sys.stderr)
-        if response.status_code == 200:
-            break
-        body = response.text[:300]
-        print(f"[omniai] error body: {body}", file=sys.stderr)
-        response.close()
-        if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-            time.sleep(4 * (attempt + 1))
-            continue
-        if response.status_code in (401, 403):
-            fail(f"في مشكلة في مفتاح OmniAI API (كود {response.status_code}). "
-                 "اتأكد إن OMNIAI_API_KEY صح.")
-        elif response.status_code == 429:
-            fail("الطلبات كتير دلوقتي أو الرصيد خلص. استنى شوية وجرّب تاني.")
-        else:
-            fail(f"معلش، خدمة الذكاء الاصطناعي ردت بخطأ (كود {response.status_code}). "
-                 "جرّب تاني كمان شوية.")
-        return
 
-    # مهم: فك ترميز UTF-8 بنفسنا، لأن requests بيخمّن ترميز غلط للعربي
-    response.encoding = "utf-8"
-    reply = ""
-    last_edit = 0.0
-    last_shown = ""
-    try:
-        for raw_bytes in response.iter_lines(decode_unicode=False):
-            raw = (raw_bytes.decode("utf-8", "replace")
-                   if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes)
-            if not raw or not raw.startswith("data:"):
+        if response.status_code != 200:
+            body = response.text[:300]
+            print(f"[omniai] error body: {body}", file=sys.stderr)
+            status = response.status_code
+            response.close()
+            if status in (429, 500, 502, 503, 504) and attempt < 3:
+                edit_message(chat_id, message_id, "⏳ الخدمة زحمة، بحاول تاني...")
+                time.sleep(5 * (attempt + 1))
                 continue
-            data = raw[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                event = _json.loads(data)
-            except ValueError:
-                continue
-            if event.get("type") == "response.output_text.delta":
-                reply += event.get("delta") or ""
-                now = time.time()
-                shown = reply.strip()
-                if (shown and shown != last_shown
-                        and now - last_edit >= 1.2
-                        and len(shown) <= TELEGRAM_MESSAGE_LIMIT):
-                    edit_message(chat_id, message_id, shown + " ▌")
-                    last_shown = shown
-                    last_edit = now
-    except requests.RequestException as exc:
-        print(f"[omniai] stream failed: {exc}", file=sys.stderr)
-        if not reply.strip():
-            fail("معلش، حصلت مشكلة في الاتصال. جرّب تبعت رسالتك تاني كمان شوية.")
+            if status in (401, 403):
+                fail(f"في مشكلة في مفتاح OmniAI API (كود {status}). "
+                     "اتأكد إن OMNIAI_API_KEY صح.")
+            elif status == 429:
+                fail("الخدمة زحمة دلوقتي. استنى دقيقة وابعت رسالتك تاني.")
+            else:
+                fail(f"معلش، خدمة الذكاء الاصطناعي ردت بخطأ (كود {status}). "
+                     "جرّب تاني كمان شوية.")
             return
-    finally:
-        response.close()
+
+        # مهم: فك ترميز UTF-8 بنفسنا، لأن requests بيخمّن ترميز غلط للعربي
+        response.encoding = "utf-8"
+        reply = ""
+        stream_error = ""
+        last_edit = 0.0
+        last_shown = ""
+        try:
+            for raw_bytes in response.iter_lines(decode_unicode=False):
+                raw = (raw_bytes.decode("utf-8", "replace")
+                       if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes)
+                if not raw or not raw.startswith("data:"):
+                    continue
+                data = raw[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = _json.loads(data)
+                except ValueError:
+                    continue
+                etype = event.get("type")
+                if etype == "response.output_text.delta":
+                    reply += event.get("delta") or ""
+                    now = time.time()
+                    shown = reply.strip()
+                    if (shown and shown != last_shown
+                            and now - last_edit >= 1.2
+                            and len(shown) <= TELEGRAM_MESSAGE_LIMIT):
+                        edit_message(chat_id, message_id, shown + " ▌")
+                        last_shown = shown
+                        last_edit = now
+                elif etype in ("response.failed", "error"):
+                    err = (event.get("response") or {}).get("error") or event.get("error") or {}
+                    stream_error = str(err.get("code") or err.get("message") or etype)
+                    print(f"[omniai] stream error: {stream_error}", file=sys.stderr)
+                elif etype == "response.completed" and not reply.strip():
+                    for item in (event.get("response") or {}).get("output") or []:
+                        for block in item.get("content") or []:
+                            if block.get("text"):
+                                reply += block["text"]
+        except requests.RequestException as exc:
+            print(f"[omniai] stream failed: {exc}", file=sys.stderr)
+            stream_error = "connection"
+        finally:
+            response.close()
+
+        if reply.strip():
+            break
+
+        # الرد فاضي: غالبًا زحمة عند OmniAI (بيبعت response.failed جوه البث)
+        last_error = stream_error
+        if attempt < 3:
+            edit_message(chat_id, message_id, "⏳ الخدمة زحمة، بحاول تاني...")
+            time.sleep(5 * (attempt + 1))
+            continue
 
     reply = reply.strip()
     if not reply:
-        fail("معلش، ما وصلنيش رد. جرّب تصيغ رسالتك بشكل تاني.")
+        print(f"[omniai] empty reply, last_error={last_error}", file=sys.stderr)
+        fail("الخدمة زحمة دلوقتي ومش بترد. استنى دقيقة وابعت رسالتك تاني.")
         return
 
     history.append({"role": "user", "content": user_text})
@@ -241,13 +265,183 @@ def ask_omniai(user_id, user_text, chat_id):
         send_message(chat_id, reply)
 
 # ---------------------------------------------------------------------------
+# تلخيص الملفات والمحاضرات (PDF / Word / نص)
+# ---------------------------------------------------------------------------
+
+def _omniai_text(prompt, max_attempts=4):
+    """نداء OmniAI بدون بث، مع إعادة محاولة عند الزحمة. يرجع النص أو ''."""
+    for attempt in range(max_attempts):
+        try:
+            response = requests.post(
+                OMNIAI_API_URL,
+                headers={
+                    "Authorization": f"Bearer {OMNIAI_API_KEY}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": BROWSER_USER_AGENT,
+                },
+                json={"model": OMNIAI_MODEL,
+                      "input": [{"role": "user", "content": prompt}]},
+                timeout=55,
+            )
+        except requests.RequestException as exc:
+            print(f"[omniai] doc request failed: {exc}", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+            continue
+        if response.status_code == 200:
+            try:
+                data = response.json()
+                reply = (data.get("output_text") or "").strip()
+                if not reply:
+                    parts = []
+                    for item in data.get("output") or []:
+                        for block in item.get("content") or []:
+                            if block.get("text"):
+                                parts.append(block["text"])
+                    reply = "".join(parts).strip()
+                if reply:
+                    return reply
+            except ValueError:
+                pass
+        print(f"[omniai] doc HTTP {response.status_code}: {response.text[:200]}",
+              file=sys.stderr)
+        if response.status_code in (429, 500, 502, 503, 504):
+            time.sleep(5 * (attempt + 1))
+            continue
+        break
+    return ""
+
+
+def _extract_text(file_bytes, file_name, mime_type):
+    name = (file_name or "").lower()
+    if name.endswith(".pdf") or mime_type == "application/pdf":
+        import io
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages = []
+        for page in reader.pages[:80]:
+            try:
+                pages.append(page.extract_text() or "")
+            except Exception:
+                continue
+        return "\n".join(pages).strip()
+    if name.endswith(".docx"):
+        import io
+        import re as _re
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            xml = zf.read("word/document.xml").decode("utf-8", "replace")
+        xml = _re.sub(r"</w:p>", "\n", xml)
+        xml = _re.sub(r"<[^>]+>", "", xml)
+        return xml.strip()
+    if name.endswith((".txt", ".md")) or (mime_type or "").startswith("text/"):
+        for encoding in ("utf-8", "cp1256", "latin-1"):
+            try:
+                return file_bytes.decode(encoding).strip()
+            except UnicodeDecodeError:
+                continue
+    return ""
+
+
+def handle_document(message, chat_id, user_id):
+    document = message.get("document") or {}
+    file_id = document.get("file_id")
+    file_name = document.get("file_name") or "ملف"
+    mime_type = document.get("mime_type") or ""
+    caption = (message.get("caption") or "").strip()
+    size = document.get("file_size") or 0
+
+    if size > 15 * 1024 * 1024:
+        send_message(chat_id, "الملف كبير أوي (أكتر من 15 ميجا). ابعت نسخة أصغر أو قسمه أجزاء.")
+        return
+
+    placeholder = send_message(chat_id, f"📄 وصلني «{file_name}»، بقراه دلوقتي...")
+    message_id = (placeholder or {}).get("message_id")
+
+    def update(text):
+        if message_id is not None:
+            edit_message(chat_id, message_id, text)
+        else:
+            send_message(chat_id, text)
+
+    info = telegram_call("getFile", {"file_id": file_id})
+    file_path = (info or {}).get("file_path")
+    if not file_path:
+        update("معلش، ما عرفتش أنزّل الملف من تيلجرام. جرّب تبعته تاني.")
+        return
+    try:
+        download = requests.get(
+            f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}",
+            timeout=55)
+        download.raise_for_status()
+        file_bytes = download.content
+    except requests.RequestException as exc:
+        print(f"[bot] download failed: {exc}", file=sys.stderr)
+        update("معلش، حصلت مشكلة وأنا بنزّل الملف. جرّب تاني.")
+        return
+
+    try:
+        text = _extract_text(file_bytes, file_name, mime_type)
+    except Exception as exc:
+        print(f"[bot] extract failed: {exc}", file=sys.stderr)
+        text = ""
+    if len(text) < 50:
+        update("ما عرفتش أقرأ نص من الملف ده. لو هو PDF صور (سكانر) مش هيتقرأ، "
+               "جرّب PDF فيه نص أو ملف Word أو TXT.")
+        return
+
+    instruction = caption or "لخّص المحاضرة/الملف ده تلخيص واضح ومنظم"
+    chunks = [text[i:i + 12000] for i in range(0, len(text), 12000)][:6]
+    summaries = []
+    for index, chunk in enumerate(chunks, 1):
+        if len(chunks) > 1:
+            update(f"📄 بقرأ الملف... الجزء {index} من {len(chunks)}")
+        prompt = (
+            f"{instruction}\n\n"
+            "اعمل ملخص منظم بالعربي: العناوين الرئيسية، أهم النقاط، "
+            "التعريفات والقوانين المهمة إن وجدت، وأسئلة محتملة على المحتوى في الآخر.\n\n"
+            f"النص:\n{chunk}"
+        )
+        part = _omniai_text(prompt)
+        if part:
+            summaries.append(part)
+
+    if not summaries:
+        update("الخدمة زحمة دلوقتي ومش بترد. استنى دقيقة وابعت الملف تاني.")
+        return
+
+    if len(summaries) == 1:
+        final = summaries[0]
+    else:
+        update("📄 بجمع الملخص النهائي...")
+        combined = _omniai_text(
+            f"{instruction}\n\nدي ملخصات أجزاء ملف واحد، ادمجها في ملخص نهائي واحد "
+            "منظم بالعربي من غير تكرار، مع أهم النقاط والتعريفات وأسئلة محتملة:\n\n"
+            + "\n\n---\n\n".join(summaries))
+        final = combined or "\n\n".join(summaries)
+
+    histories[user_id].append({"role": "user", "content": f"[ملف: {file_name}] {instruction}"})
+    histories[user_id].append({"role": "assistant", "content": final[:3000]})
+
+    parts = split_message(final)
+    if message_id is not None:
+        edit_message(chat_id, message_id, parts[0])
+        for part in parts[1:]:
+            send_message(chat_id, part)
+    else:
+        send_message(chat_id, final)
+
+
+# ---------------------------------------------------------------------------
 # معالجة الرسائل
 # ---------------------------------------------------------------------------
 
 WELCOME_TEXT = (
     "أهلًا بيك 👋 أنا بوت شات جي بي تي على تيلجرام.\n"
     "ابعت لي أي سؤال أو رسالة وهرد عليك على طول، "
-    "وفاكر آخر كلامنا عشان المحادثة تبقى متصلة.\n\n"
+    "وفاكر آخر كلامنا عشان المحادثة تبقى متصلة.\n"
+    "وتقدر تبعت لي ملف محاضرة PDF أو Word أو TXT وألخصهولك، "
+    "واكتب معاه طلبك لو عايز حاجة معينة.\n\n"
     "الأوامر:\n"
     "/start — رسالة الترحيب دي\n"
     "/reset — مسح ذاكرة المحادثة والبدء من جديد"
@@ -262,8 +456,13 @@ def handle_message(message):
     if chat_id is None:
         return
 
+    if message.get("document"):
+        send_typing(chat_id)
+        handle_document(message, chat_id, user_id)
+        return
+
     if not text:
-        send_message(chat_id, "أنا برد على الرسائل النصية بس. ابعت لي سؤالك كتابة 📝")
+        send_message(chat_id, "ابعت لي سؤالك كتابة 📝 أو ابعت ملف محاضرة PDF/Word/TXT وألخصهولك.")
         return
 
     command = text.split()[0].split("@")[0].lower()
